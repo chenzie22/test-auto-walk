@@ -1,0 +1,1094 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+
+local SAMPLE_RATE = 0.1
+local MAX_FRAMES = 6000
+local GUI_NAME = "OWEX_RECORDER"
+
+local recordings = {}
+local frames = {}
+local animationEvents = {}
+local selected = nil
+
+local recording = false
+local playing = false
+local looping = false
+local minimized = false
+local elapsed = 0
+local sampleTimer = 0
+local playToken = 0
+local animationConnection = nil
+local activeTracks = {}
+local viewportConnection = nil
+local heartbeatConnection = nil
+local characterConnection = nil
+local inputChangedConnection = nil
+local inputEndedConnection = nil
+local continueFromCurrent = true
+local currentPanelHeight = 484
+
+--==================================================
+-- CHARACTER HELPERS
+--==================================================
+
+local function getCharacter()
+    return player.Character
+end
+
+local function getHumanoid()
+    local character = getCharacter()
+    return character and character:FindFirstChildOfClass("Humanoid")
+end
+
+local function getRoot()
+    local character = getCharacter()
+    return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+local function getAnimator()
+    local humanoid = getHumanoid()
+    return humanoid and humanoid:FindFirstChildOfClass("Animator")
+end
+
+--==================================================
+-- GUI
+--==================================================
+
+local oldGui = player:FindFirstChild("PlayerGui")
+        and player.PlayerGui:FindFirstChild(GUI_NAME)
+if oldGui then
+    oldGui:Destroy()
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = GUI_NAME
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = false
+gui.DisplayOrder = 50
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.AnchorPoint = Vector2.new(0.5, 0.5)
+main.Size = UDim2.fromOffset(320, 484)
+main.Position = UDim2.fromScale(0.5, 0.5)
+main.BackgroundColor3 = Color3.fromRGB(24, 26, 34)
+main.BorderSizePixel = 0
+main.Parent = gui
+
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 12)
+
+local uiScale = Instance.new("UIScale")
+uiScale.Parent = main
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(65, 70, 90)
+stroke.Thickness = 1
+stroke.Parent = main
+
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 48)
+header.Active = true
+header.BackgroundColor3 = Color3.fromRGB(35, 38, 50)
+header.BorderSizePixel = 0
+header.Parent = main
+
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -104, 1, 0)
+title.Position = UDim2.fromOffset(14, 0)
+title.BackgroundTransparency = 1
+title.Text = "OWEX  |  RECORDER"
+title.TextColor3 = Color3.fromRGB(245, 245, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 15
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = header
+
+local minimize = Instance.new("TextButton")
+minimize.Size = UDim2.fromOffset(32, 30)
+minimize.Position = UDim2.new(1, -76, 0, 9)
+minimize.Text = "-"
+minimize.TextColor3 = Color3.new(1, 1, 1)
+minimize.BackgroundColor3 = Color3.fromRGB(65, 70, 90)
+minimize.Font = Enum.Font.GothamBold
+minimize.TextSize = 16
+minimize.Parent = header
+Instance.new("UICorner", minimize).CornerRadius = UDim.new(0, 6)
+
+local close = Instance.new("TextButton")
+close.Size = UDim2.fromOffset(32, 30)
+close.Position = UDim2.new(1, -38, 0, 9)
+close.Text = "X"
+close.TextColor3 = Color3.new(1, 1, 1)
+close.BackgroundColor3 = Color3.fromRGB(155, 55, 65)
+close.Font = Enum.Font.GothamBold
+close.TextSize = 13
+close.Parent = header
+Instance.new("UICorner", close).CornerRadius = UDim.new(0, 6)
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -24, 0, 30)
+status.Position = UDim2.fromOffset(12, 55)
+status.BackgroundTransparency = 1
+status.Text = "READY"
+status.TextColor3 = Color3.fromRGB(100, 220, 150)
+status.Font = Enum.Font.GothamMedium
+status.TextSize = 12
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.Parent = main
+
+local divider = Instance.new("Frame")
+divider.Size = UDim2.new(1, -24, 0, 1)
+divider.Position = UDim2.fromOffset(12, 88)
+divider.BackgroundColor3 = Color3.fromRGB(65, 68, 82)
+divider.BorderSizePixel = 0
+divider.Parent = main
+
+local function setStatus(message, color)
+    status.Text = tostring(message)
+    status.TextColor3 = color or Color3.fromRGB(180, 190, 205)
+end
+
+local function makeButton(text, x, y, width, height, color, callback)
+    local button = Instance.new("TextButton")
+    button.Size = UDim2.fromOffset(width, height)
+    button.Position = UDim2.fromOffset(x, y)
+    button.BackgroundColor3 = color
+    button.TextColor3 = Color3.new(1, 1, 1)
+    button.Text = text
+    button.Font = Enum.Font.GothamBold
+    button.TextSize = 12
+    button.AutoButtonColor = true
+    button.Parent = main
+    Instance.new("UICorner", button).CornerRadius = UDim.new(0, 7)
+    button.Activated:Connect(callback)
+    return button
+end
+
+local buttonByLabel = {}
+
+local function addButton(text, x, y, width, height, color, callback)
+    local button = makeButton(text, x, y, width, height, color, callback)
+    buttonByLabel[text] = button
+    return button
+end
+
+--==================================================
+-- RECORDING CONTROLS
+--==================================================
+
+local refreshList
+
+addButton("RECORD", 12, 102, 143, 36, Color3.fromRGB(180, 65, 75), function()
+    if recording or playing then
+        setStatus("Stop the current action first", Color3.fromRGB(255, 190, 100))
+        return
+    end
+
+    local root = getRoot()
+    if not root then
+        setStatus("Character is not ready", Color3.fromRGB(255, 100, 110))
+        return
+    end
+
+    frames = {}
+    animationEvents = {}
+    elapsed = 0
+    sampleTimer = 0
+    recording = true
+
+    if animationConnection then
+        animationConnection:Disconnect()
+        animationConnection = nil
+    end
+
+    local animator = getAnimator()
+    if animator then
+        animationConnection = animator.AnimationPlayed:Connect(function(track)
+            if not recording or not track.Animation then
+                return
+            end
+
+            local animationId = track.Animation.AnimationId
+            if animationId == "" then
+                return
+            end
+
+            local priorityName = "Movement"
+            pcall(function()
+                priorityName = track.Priority.Name
+            end)
+
+            local event = {
+                type = "START",
+                t = elapsed,
+                id = animationId,
+                speed = track.Speed,
+                looped = track.Looped,
+                priority = priorityName,
+            }
+            table.insert(animationEvents, event)
+
+            track.Stopped:Once(function()
+                if recording then
+                    table.insert(animationEvents, {
+                        type = "STOP",
+                        t = elapsed,
+                        id = animationId,
+                    })
+                end
+            end)
+        end)
+    end
+
+    setStatus("RECORDING... Move your character", Color3.fromRGB(255, 100, 110))
+
+    minimized = true
+    for _, child in ipairs(main:GetChildren()) do
+        if child:IsA("GuiObject") and child ~= header and child ~= stroke then
+            child.Visible = false
+        end
+    end
+    main.Size = UDim2.fromOffset(320, 48)
+end)
+
+addButton("STOP", 165, 102, 143, 36, Color3.fromRGB(65, 70, 90), function()
+    if not recording then
+        setStatus("Nothing is recording")
+        return
+    end
+
+    recording = false
+    if animationConnection then
+        animationConnection:Disconnect()
+        animationConnection = nil
+    end
+
+    setStatus(#frames >= 2 and "Recording stopped" or "Recording is too short")
+
+    minimized = false
+    for _, child in ipairs(main:GetChildren()) do
+        if child:IsA("GuiObject") and child ~= header and child ~= stroke then
+            child.Visible = true
+        end
+    end
+    main.Size = UDim2.fromOffset(320, currentPanelHeight)
+end)
+
+addButton("SAVE", 12, 146, 143, 34, Color3.fromRGB(55, 125, 95), function()
+    if recording then
+        setStatus("Stop recording before saving")
+        return
+    end
+
+    if #frames < 2 then
+        setStatus("No recording to save")
+        return
+    end
+
+    local data = {
+        name = "Recording " .. (#recordings + 1),
+        frames = table.clone(frames),
+        animations = table.clone(animationEvents),
+        duration = elapsed,
+    }
+
+    table.insert(recordings, data)
+    selected = data
+    setStatus("Recording saved!", Color3.fromRGB(100, 220, 150))
+    refreshList()
+end)
+
+addButton("TP START", 165, 146, 68, 34, Color3.fromRGB(65, 85, 125), function()
+    if not selected then
+        setStatus("Select a recording first")
+        return
+    end
+
+    local character = getCharacter()
+    if character and selected.frames[1] then
+        character:PivotTo(selected.frames[1].cf)
+        setStatus("Teleported to route start")
+    end
+end)
+
+addButton("TP END", 240, 146, 68, 34, Color3.fromRGB(65, 85, 125), function()
+    if not selected then
+        setStatus("Select a recording first")
+        return
+    end
+
+    local character = getCharacter()
+    if character and selected.frames[#selected.frames] then
+        character:PivotTo(selected.frames[#selected.frames].cf)
+        setStatus("Teleported to route end")
+    end
+end)
+
+--==================================================
+-- RECORDING LIST
+--==================================================
+
+local listTitle = Instance.new("TextLabel")
+listTitle.Size = UDim2.new(1, -24, 0, 25)
+listTitle.Position = UDim2.fromOffset(12, 190)
+listTitle.BackgroundTransparency = 1
+listTitle.Text = "SAVED RECORDINGS"
+listTitle.TextColor3 = Color3.fromRGB(180, 190, 205)
+listTitle.Font = Enum.Font.GothamBold
+listTitle.TextSize = 11
+listTitle.TextXAlignment = Enum.TextXAlignment.Left
+listTitle.Parent = main
+
+local list = Instance.new("ScrollingFrame")
+list.Size = UDim2.new(1, -24, 0, 112)
+list.Position = UDim2.fromOffset(12, 217)
+list.BackgroundColor3 = Color3.fromRGB(32, 34, 44)
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 3
+list.CanvasSize = UDim2.new()
+list.Parent = main
+
+Instance.new("UICorner", list).CornerRadius = UDim.new(0, 7)
+
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 4)
+layout.Parent = list
+
+refreshList = function()
+    for _, child in ipairs(list:GetChildren()) do
+        if child:IsA("TextButton") then
+            child:Destroy()
+        end
+    end
+
+    for index, data in ipairs(recordings) do
+        local button = Instance.new("TextButton")
+        button.Size = UDim2.new(1, -8, 0, 30)
+        button.BackgroundColor3 = data == selected
+            and Color3.fromRGB(55, 115, 95)
+            or Color3.fromRGB(55, 60, 78)
+        button.TextColor3 = Color3.new(1, 1, 1)
+        button.Text = string.format("%02d  %s  (%.1fs)", index, data.name, data.duration or 0)
+        button.Font = Enum.Font.Gotham
+        button.TextSize = 12
+        button.Parent = list
+        Instance.new("UICorner", button).CornerRadius = UDim.new(0, 5)
+
+        button.Activated:Connect(function()
+            selected = data
+            setStatus("Selected: " .. data.name)
+            refreshList()
+        end)
+    end
+
+    task.defer(function()
+        list.CanvasSize = UDim2.fromOffset(0, layout.AbsoluteContentSize.Y + 8)
+    end)
+end
+
+local function mergeRecordings(routeList)
+    if not routeList or #routeList == 0 then
+        return nil
+    end
+
+    local mergedFrames = {}
+    local mergedAnimations = {}
+    local mergedDuration = 0
+
+    for routeIndex, route in ipairs(routeList) do
+        if route.frames and #route.frames > 0 then
+            local routeStart = mergedDuration
+
+            for frameIndex, frame in ipairs(route.frames) do
+                if routeIndex == 1 or frameIndex > 1 then
+                    table.insert(mergedFrames, {
+                        cf = frame.cf,
+                        t = routeStart + math.max(frame.t - route.frames[1].t, 0),
+                    })
+                end
+            end
+
+            for _, event in ipairs(route.animations or {}) do
+                local copiedEvent = table.clone(event)
+                copiedEvent.t = routeStart + math.max(event.t - route.frames[1].t, 0)
+                table.insert(mergedAnimations, copiedEvent)
+            end
+
+            local routeDuration = route.duration or 0
+            if route.frames[#route.frames] then
+                routeDuration = math.max(routeDuration, route.frames[#route.frames].t - route.frames[1].t)
+            end
+            mergedDuration = mergedDuration + routeDuration
+        end
+    end
+
+    if #mergedFrames < 2 then
+        return nil
+    end
+
+    table.sort(mergedAnimations, function(a, b)
+        return a.t < b.t
+    end)
+
+    return {
+        name = "Merged " .. #routeList .. " routes",
+        frames = mergedFrames,
+        animations = mergedAnimations,
+        duration = mergedDuration,
+        merged = true,
+    }
+end
+
+local function trimRouteFromCurrent(route)
+    local character = getCharacter()
+    if not character or not route or not route.frames or #route.frames < 2 then
+        return route
+    end
+
+    local root = character:FindFirstChild("HumanoidRootPart")
+    if not root then
+        return route
+    end
+
+    local nearestIndex = 1
+    local nearestDistance = math.huge
+
+    for index, frame in ipairs(route.frames) do
+        local distance = (frame.cf.Position - root.Position).Magnitude
+        if distance < nearestDistance then
+            nearestDistance = distance
+            nearestIndex = index
+        end
+    end
+
+    if nearestDistance > 50 then
+        return route
+    end
+
+    local nearestTime = route.frames[nearestIndex].t
+    local trimmedFrames = {}
+    for index = nearestIndex, #route.frames do
+        local frame = route.frames[index]
+        table.insert(trimmedFrames, {
+            cf = frame.cf,
+            t = frame.t - nearestTime,
+        })
+    end
+
+    local trimmedAnimations = {}
+    for _, event in ipairs(route.animations or {}) do
+        if event.t >= nearestTime then
+            local copiedEvent = table.clone(event)
+            copiedEvent.t = copiedEvent.t - nearestTime
+            table.insert(trimmedAnimations, copiedEvent)
+        end
+    end
+
+    return {
+        name = route.name,
+        frames = trimmedFrames,
+        animations = trimmedAnimations,
+        duration = #trimmedFrames > 0 and trimmedFrames[#trimmedFrames].t or 0,
+    }
+end
+
+addButton("REFRESH", 12, 338, 143, 32, Color3.fromRGB(65, 70, 90), refreshList)
+
+local loopButton
+loopButton = addButton("LOOP: OFF", 165, 338, 143, 32, Color3.fromRGB(65, 70, 90), function()
+    looping = not looping
+    loopButton.Text = looping and "LOOP: ON" or "LOOP: OFF"
+    loopButton.BackgroundColor3 = looping
+        and Color3.fromRGB(55, 125, 95)
+        or Color3.fromRGB(65, 70, 90)
+    setStatus(looping and "Loop playback enabled" or "Loop playback disabled")
+end)
+
+local continueButton
+continueButton = addButton("CONTINUE: ON", 12, 378, 143, 36, Color3.fromRGB(55, 125, 95), function()
+    continueFromCurrent = not continueFromCurrent
+    continueButton.Text = continueFromCurrent and "CONTINUE: ON" or "CONTINUE: OFF"
+    continueButton.BackgroundColor3 = continueFromCurrent
+        and Color3.fromRGB(55, 125, 95)
+        or Color3.fromRGB(65, 70, 90)
+    setStatus(continueFromCurrent and "Run from current position" or "Run from route start")
+end)
+
+addButton("MERGE + RUN", 165, 378, 143, 36, Color3.fromRGB(65, 85, 125), function()
+    local routes = {}
+    for _, route in ipairs(recordings) do
+        if not route.merged then
+            table.insert(routes, route)
+        end
+    end
+
+    if #routes < 1 then
+        setStatus("No saved routes")
+        return
+    end
+
+    local merged = mergeRecordings(routes)
+    if not merged then
+        setStatus("Not enough frames to merge")
+        return
+    end
+
+    table.insert(recordings, merged)
+    selected = merged
+    refreshList()
+    setStatus("Running " .. #routes .. " merged routes")
+    task.spawn(function()
+        playRecording(merged, continueFromCurrent)
+    end)
+end)
+--==================================================
+-- COIL HELPERS
+--==================================================
+
+local function getCoilSpeed(tool)
+    local names = { "Speed", "WalkSpeed", "SpeedMultiplier" }
+
+    for _, name in ipairs(names) do
+        local attribute = tool:GetAttribute(name)
+        if typeof(attribute) == "number" and attribute > 0 then
+            return attribute
+        end
+
+        local value = tool:FindFirstChild(name)
+        if value and (value:IsA("NumberValue") or value:IsA("IntValue")) then
+            if value.Value > 0 then
+                return value.Value
+            end
+        end
+    end
+
+    return nil
+end
+
+local function findFastestCoil()
+    local character = getCharacter()
+    local backpack = player:FindFirstChildOfClass("Backpack")
+    if not character or not backpack then
+        return nil, nil
+    end
+
+    local fastestTool = nil
+    local fastestSpeed = -math.huge
+
+    for _, container in ipairs({ character, backpack }) do
+        for _, tool in ipairs(container:GetChildren()) do
+            if tool:IsA("Tool") then
+                local speed = getCoilSpeed(tool)
+                if speed and speed > fastestSpeed then
+                    fastestSpeed = speed
+                    fastestTool = tool
+                end
+            end
+        end
+    end
+
+    return fastestTool, fastestSpeed
+end
+
+local function equipFastestCoil()
+    local tool, _ = findFastestCoil()
+    if not tool then
+        return false, "No supported Speed Coil found"
+    end
+
+    local humanoid = getHumanoid()
+    if not humanoid then
+        return false, "Humanoid not found"
+    end
+
+    if tool.Parent == getCharacter() then
+        return true, tool.Name
+    end
+
+    if tool.Parent == player:FindFirstChildOfClass("Backpack") then
+        humanoid:EquipTool(tool)
+        task.wait(0.12)
+        if tool.Parent == getCharacter() then
+            return true, tool.Name
+        end
+    end
+
+    return false, "Coil could not be equipped"
+end
+
+--==================================================
+-- ANIMATION PLAYBACK
+--==================================================
+
+local function stopRecordedAnimations()
+    for _, track in ipairs(activeTracks) do
+        pcall(function()
+            track:Stop(0.05)
+        end)
+    end
+    table.clear(activeTracks)
+end
+
+local function playAnimationEvent(event)
+    local animator = getAnimator()
+    if not animator then
+        return
+    end
+
+    if event.type == "START" then
+        local animation = Instance.new("Animation")
+        animation.AnimationId = event.id
+
+        local success, track = pcall(function()
+            return animator:LoadAnimation(animation)
+        end)
+
+        if not success or not track then
+            animation:Destroy()
+            return
+        end
+
+        local priority = Enum.AnimationPriority.Movement
+        if event.priority and Enum.AnimationPriority[event.priority] then
+            priority = Enum.AnimationPriority[event.priority]
+        end
+
+        track.Looped = event.looped == true
+        track.Priority = priority
+        track:Play(0.05)
+        track:AdjustSpeed(event.speed or 1)
+        table.insert(activeTracks, track)
+        animation:Destroy()
+
+    elseif event.type == "STOP" then
+        for _, track in ipairs(activeTracks) do
+            if track.Animation and track.Animation.AnimationId == event.id then
+                track:Stop(0.05)
+            end
+        end
+    end
+end
+
+--==================================================
+-- PLAYBACK
+--==================================================
+
+local playbackState = nil
+
+local function restorePlaybackState()
+    if playbackState then
+        local character = playbackState.character
+        local humanoid = playbackState.humanoid
+
+        if player.Character == character and humanoid and humanoid.Parent then
+            humanoid.AutoRotate = playbackState.autoRotate
+            humanoid.WalkSpeed = playbackState.walkSpeed
+            humanoid.JumpPower = playbackState.jumpPower
+            humanoid.JumpHeight = playbackState.jumpHeight
+        end
+
+        playbackState = nil
+    end
+end
+
+local function playRecording(dataOverride, continueAtCurrent)
+    local data = dataOverride or selected
+
+    if not data then
+        setStatus("Select a recording first")
+        return
+    end
+    if recording or playing then
+        setStatus("Another action is active")
+        return
+    end
+
+    local character = getCharacter()
+    local humanoid = getHumanoid()
+    local root = getRoot()
+    if not character or not humanoid or not root or #selected.frames < 2 then
+        setStatus("Character or recording is not ready")
+        return
+    end
+
+    playToken = playToken + 1
+    local token = playToken
+    playing = true
+
+    playbackState = {
+        character = character,
+        humanoid = humanoid,
+        autoRotate = humanoid.AutoRotate,
+        walkSpeed = humanoid.WalkSpeed,
+        jumpPower = humanoid.JumpPower,
+        jumpHeight = humanoid.JumpHeight,
+    }
+
+    local coilFound, coilName = equipFastestCoil()
+    setStatus(
+        coilFound and ("Equipped: " .. coilName) or "Playing without coil",
+        coilFound and Color3.fromRGB(100, 220, 150) or Color3.fromRGB(255, 190, 100)
+    )
+
+    task.wait(0.15)
+    if not playing or token ~= playToken or player.Character ~= character then
+        restorePlaybackState()
+        playing = false
+        return
+    end
+
+    humanoid.AutoRotate = false
+    humanoid.WalkSpeed = 0
+    humanoid.JumpPower = 0
+    humanoid.JumpHeight = 0
+
+    repeat
+        if not playing or token ~= playToken or player.Character ~= character then
+            break
+        end
+
+        stopRecordedAnimations()
+        local routeData = data
+        if continueAtCurrent then
+            routeData = trimRouteFromCurrent(routeData)
+        else
+            character:PivotTo(routeData.frames[1].cf)
+        end
+
+        local events = table.clone(routeData.animations)
+        table.sort(events, function(a, b)
+            return a.t < b.t
+        end)
+
+        local animationIndex = 1
+        local frameIndex = 1
+        local startTime = os.clock()
+
+        while playing and token == playToken and player.Character == character do
+            local now = os.clock() - startTime
+
+            while frameIndex < #routeData.frames and routeData.frames[frameIndex + 1].t <= now do
+                frameIndex = frameIndex + 1
+            end
+
+            if frameIndex >= #routeData.frames then
+                character:PivotTo(routeData.frames[#routeData.frames].cf)
+                break
+            end
+
+            local beforeFrame = routeData.frames[frameIndex]
+            local afterFrame = routeData.frames[frameIndex + 1]
+            local duration = math.max(afterFrame.t - beforeFrame.t, 0.001)
+            local alpha = math.clamp((now - beforeFrame.t) / duration, 0, 1)
+            character:PivotTo(beforeFrame.cf:Lerp(afterFrame.cf, alpha))
+
+            while animationIndex <= #events and events[animationIndex].t <= now do
+                playAnimationEvent(events[animationIndex])
+                animationIndex = animationIndex + 1
+            end
+
+            RunService.Heartbeat:Wait()
+        end
+
+        stopRecordedAnimations()
+    until not looping or not playing or token ~= playToken
+
+    restorePlaybackState()
+    stopRecordedAnimations()
+    playing = false
+
+    if token == playToken then
+        setStatus("Playback finished")
+    end
+end
+
+addButton("PLAY", 12, 422, 143, 36, Color3.fromRGB(55, 135, 95), function()
+    task.spawn(function()
+        playRecording(selected, continueFromCurrent)
+    end)
+end)
+
+addButton("CANCEL", 165, 422, 143, 36, Color3.fromRGB(145, 65, 70), function()
+    if not playing then
+        setStatus("No playback running")
+        return
+    end
+
+    playing = false
+    playToken = playToken + 1
+    stopRecordedAnimations()
+    restorePlaybackState()
+    setStatus("Playback cancelled")
+end)
+
+local help = Instance.new("TextLabel")
+help.Size = UDim2.new(1, -24, 0, 16)
+help.Position = UDim2.fromOffset(12, 462)
+help.BackgroundTransparency = 1
+help.Text = "Tip: Continue starts near the character's current position."
+help.TextColor3 = Color3.fromRGB(145, 150, 165)
+help.Font = Enum.Font.Gotham
+help.TextSize = 10
+help.TextWrapped = true
+help.TextXAlignment = Enum.TextXAlignment.Left
+help.TextYAlignment = Enum.TextYAlignment.Top
+help.Parent = main
+
+local function applyResponsiveLayout()
+    local camera = workspace.CurrentCamera
+    if not camera then
+        return
+    end
+
+    local viewport = camera.ViewportSize
+    local compact = viewport.Y < 540
+    currentPanelHeight = compact and 372 or 484
+
+    if compact then
+        header.Size = UDim2.new(1, 0, 0, 44)
+        status.Position = UDim2.fromOffset(12, 48)
+        status.Size = UDim2.new(1, -24, 0, 26)
+        divider.Position = UDim2.fromOffset(12, 78)
+
+        buttonByLabel.RECORD.Position = UDim2.fromOffset(12, 84)
+        buttonByLabel.RECORD.Size = UDim2.fromOffset(143, 38)
+        buttonByLabel.STOP.Position = UDim2.fromOffset(165, 84)
+        buttonByLabel.STOP.Size = UDim2.fromOffset(143, 38)
+        buttonByLabel.SAVE.Position = UDim2.fromOffset(12, 130)
+        buttonByLabel.SAVE.Size = UDim2.fromOffset(143, 36)
+        buttonByLabel["TP START"].Position = UDim2.fromOffset(165, 130)
+        buttonByLabel["TP START"].Size = UDim2.fromOffset(68, 36)
+        buttonByLabel["TP END"].Position = UDim2.fromOffset(240, 130)
+        buttonByLabel["TP END"].Size = UDim2.fromOffset(68, 36)
+
+        listTitle.Position = UDim2.fromOffset(12, 171)
+        listTitle.Size = UDim2.new(1, -24, 0, 20)
+        list.Position = UDim2.fromOffset(12, 192)
+        list.Size = UDim2.new(1, -24, 0, 48)
+        buttonByLabel.REFRESH.Position = UDim2.fromOffset(12, 247)
+        buttonByLabel.REFRESH.Size = UDim2.fromOffset(143, 34)
+        loopButton.Position = UDim2.fromOffset(165, 247)
+        loopButton.Size = UDim2.fromOffset(143, 34)
+        buttonByLabel["CONTINUE: ON"].Position = UDim2.fromOffset(12, 288)
+        buttonByLabel["CONTINUE: ON"].Size = UDim2.fromOffset(143, 34)
+        buttonByLabel["MERGE + RUN"].Position = UDim2.fromOffset(165, 288)
+        buttonByLabel["MERGE + RUN"].Size = UDim2.fromOffset(143, 34)
+        buttonByLabel.PLAY.Position = UDim2.fromOffset(12, 329)
+        buttonByLabel.PLAY.Size = UDim2.fromOffset(143, 36)
+        buttonByLabel.CANCEL.Position = UDim2.fromOffset(165, 329)
+        buttonByLabel.CANCEL.Size = UDim2.fromOffset(143, 36)
+        help.Visible = false
+    else
+        header.Size = UDim2.new(1, 0, 0, 48)
+        status.Position = UDim2.fromOffset(12, 55)
+        status.Size = UDim2.new(1, -24, 0, 30)
+        divider.Position = UDim2.fromOffset(12, 88)
+
+        buttonByLabel.RECORD.Position = UDim2.fromOffset(12, 102)
+        buttonByLabel.RECORD.Size = UDim2.fromOffset(143, 36)
+        buttonByLabel.STOP.Position = UDim2.fromOffset(165, 102)
+        buttonByLabel.STOP.Size = UDim2.fromOffset(143, 36)
+        buttonByLabel.SAVE.Position = UDim2.fromOffset(12, 146)
+        buttonByLabel.SAVE.Size = UDim2.fromOffset(143, 34)
+        buttonByLabel["TP START"].Position = UDim2.fromOffset(165, 146)
+        buttonByLabel["TP START"].Size = UDim2.fromOffset(68, 34)
+        buttonByLabel["TP END"].Position = UDim2.fromOffset(240, 146)
+        buttonByLabel["TP END"].Size = UDim2.fromOffset(68, 34)
+
+        listTitle.Position = UDim2.fromOffset(12, 190)
+        listTitle.Size = UDim2.new(1, -24, 0, 25)
+        list.Position = UDim2.fromOffset(12, 217)
+        list.Size = UDim2.new(1, -24, 0, 112)
+        buttonByLabel.REFRESH.Position = UDim2.fromOffset(12, 338)
+        buttonByLabel.REFRESH.Size = UDim2.fromOffset(143, 32)
+        loopButton.Position = UDim2.fromOffset(165, 338)
+        loopButton.Size = UDim2.fromOffset(143, 32)
+        buttonByLabel["CONTINUE: ON"].Position = UDim2.fromOffset(12, 378)
+        buttonByLabel["CONTINUE: ON"].Size = UDim2.fromOffset(143, 36)
+        buttonByLabel["MERGE + RUN"].Position = UDim2.fromOffset(165, 378)
+        buttonByLabel["MERGE + RUN"].Size = UDim2.fromOffset(143, 36)
+        buttonByLabel.PLAY.Position = UDim2.fromOffset(12, 422)
+        buttonByLabel.PLAY.Size = UDim2.fromOffset(143, 36)
+        buttonByLabel.CANCEL.Position = UDim2.fromOffset(165, 422)
+        buttonByLabel.CANCEL.Size = UDim2.fromOffset(143, 36)
+        help.Visible = true
+    end
+
+    local availableWidth = math.max(viewport.X - 24, 1)
+    local availableHeight = math.max(viewport.Y - 56, 1)
+    uiScale.Scale = math.min(
+        1,
+        availableWidth / 320,
+        availableHeight / currentPanelHeight
+    )
+    main.Size = UDim2.fromOffset(320, minimized and 48 or currentPanelHeight)
+    main.Position = UDim2.fromScale(0.5, 0.5)
+
+    if minimized then
+        for _, child in ipairs(main:GetChildren()) do
+            if child:IsA("GuiObject") and child ~= header then
+                child.Visible = false
+            end
+        end
+    end
+end
+
+applyResponsiveLayout()
+if workspace.CurrentCamera then
+    viewportConnection = workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(applyResponsiveLayout)
+end
+
+--==================================================
+-- RECORDING LOOP
+--==================================================
+
+heartbeatConnection = RunService.Heartbeat:Connect(function(dt)
+    if not recording then
+        return
+    end
+
+    elapsed = elapsed + dt
+    sampleTimer = sampleTimer + dt
+
+    if sampleTimer >= SAMPLE_RATE then
+        sampleTimer = sampleTimer - SAMPLE_RATE
+
+        local rootPart = getRoot()
+        if rootPart and #frames < MAX_FRAMES then
+            table.insert(frames, {
+                cf = rootPart.CFrame,
+                t = elapsed,
+            })
+        end
+
+        if #frames >= MAX_FRAMES then
+            recording = false
+            if animationConnection then
+                animationConnection:Disconnect()
+                animationConnection = nil
+            end
+            setStatus("Recording limit reached", Color3.fromRGB(255, 190, 100))
+        end
+    end
+end)
+
+--==================================================
+-- CHARACTER RESET SAFETY
+--==================================================
+
+characterConnection = player.CharacterAdded:Connect(function()
+    if recording then
+        recording = false
+        if animationConnection then
+            animationConnection:Disconnect()
+            animationConnection = nil
+        end
+        setStatus("Recording stopped: character respawned")
+    end
+
+    if playing then
+        playing = false
+        playToken = playToken + 1
+        stopRecordedAnimations()
+        restorePlaybackState()
+        setStatus("Playback stopped: character respawned")
+    end
+end)
+
+--==================================================
+-- WINDOW CONTROLS
+--==================================================
+
+minimize.Activated:Connect(function()
+    minimized = not minimized
+    for _, child in ipairs(main:GetChildren()) do
+        if child:IsA("GuiObject") and child ~= header and child ~= stroke then
+            child.Visible = not minimized
+        end
+    end
+    if not minimized and currentPanelHeight == 334 then
+        help.Visible = false
+    end
+    main.Size = minimized
+        and UDim2.fromOffset(320, 48)
+        or UDim2.fromOffset(320, currentPanelHeight)
+end)
+
+close.Activated:Connect(function()
+    recording = false
+    playing = false
+    playToken = playToken + 1
+    if animationConnection then
+        animationConnection:Disconnect()
+        animationConnection = nil
+    end
+    stopRecordedAnimations()
+    restorePlaybackState()
+    if heartbeatConnection then
+        heartbeatConnection:Disconnect()
+        heartbeatConnection = nil
+    end
+    if characterConnection then
+        characterConnection:Disconnect()
+        characterConnection = nil
+    end
+    if viewportConnection then
+        viewportConnection:Disconnect()
+        viewportConnection = nil
+    end
+    if inputChangedConnection then
+        inputChangedConnection:Disconnect()
+        inputChangedConnection = nil
+    end
+    if inputEndedConnection then
+        inputEndedConnection:Disconnect()
+        inputEndedConnection = nil
+    end
+    gui:Destroy()
+end)
+
+--==================================================
+-- DRAGGABLE WINDOW
+--==================================================
+
+local dragging = false
+local dragStart = nil
+local startPosition = nil
+
+header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPosition = main.Position
+    end
+end)
+
+inputChangedConnection = UserInputService.InputChanged:Connect(function(input)
+    if dragging and dragStart and startPosition
+        and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        main.Position = UDim2.new(
+            startPosition.X.Scale,
+            startPosition.X.Offset + delta.X,
+            startPosition.Y.Scale,
+            startPosition.Y.Offset + delta.Y
+        )
+    end
+end)
+
+inputEndedConnection = UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end)
+
+print("OWEX Recorder loaded successfully!")
